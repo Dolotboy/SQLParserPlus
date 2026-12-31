@@ -688,29 +688,20 @@ def main():
                                                arrow=tk.LAST, fill="green", width=2, 
                                                tags=("link_line", "type:view_link", f"link_src_{u_src}_{i}"), state=state)
             else:
-                for i, col in enumerate(t_src.columns):
-                    if hasattr(col, "referenceTable") and col.referenceTable and col.referenceColumn:
-                        # Find target uuid
-                        u_tgt = name_to_uuid.get(col.referenceTable)
-                        if not u_tgt: continue
-                        
-                        t_tgt = uuid_to_table[u_tgt]
-                        tgt_col_idx = -1
-                        for j, c_tgt in enumerate(t_tgt.columns):
-                            if c_tgt.name == col.referenceColumn:
-                                tgt_col_idx = j
-                                break
-                        
-                        if tgt_col_idx == -1: continue
-                        
-                        src_pt = get_column_connection_point(u_tgt, tgt_col_idx, is_source=True)
-                        tgt_pt = get_column_connection_point(u_src, i, is_source=False)
-                        
+                sources = {c.name: i for i, c in enumerate(t_src.columns)}
+                for key_index, key in enumerate(t_src.foreignKeys):
+                    u_tgt = name_to_uuid.get(key["table"])
+                    if not u_tgt:
+                        continue
+                    targets = {c.name: j for j, c in enumerate(uuid_to_table[u_tgt].columns)}
+                    for name, ref in zip(key["columns"], key["references"]):
+                        if name not in sources or ref not in targets:
+                            continue
+                        src_pt = get_column_connection_point(u_tgt, targets[ref], is_source=True)
+                        tgt_pt = get_column_connection_point(u_src, sources[name], is_source=False)
                         if src_pt and tgt_pt:
-                            canvas.create_line(src_pt[0], src_pt[1], tgt_pt[0], tgt_pt[1], 
-                                               arrow=tk.LAST, fill="black", width=2, 
-                                               tags=("link_line", f"link_src_{u_src}_{i}"))
-
+                            canvas.create_line(*src_pt, *tgt_pt, arrow=tk.LAST, fill="black", width=2,
+                                               tags=("link_line", f"link_src_{u_src}_{key_index}"))
 
     def add_table_block(table_name: str = "Table_Name", table_x: int = 325, table_y: int = 85, add_to_model: bool = True, block_size=None):
         nonlocal db_model
@@ -958,12 +949,14 @@ def main():
             # Remove from model
             if db_model and table in db_model.tables:
                 db_model.tables.remove(table)
-            
+                db_model.remove_links(table)
+
             # Remove from visual mapping
             del uuid_to_table[tag]
             
             # Remove from canvas
             canvas.delete(tag)
+            draw_links()
             
     menu_table.add_command(label="Delete Table", command=on_delete_table)
 
@@ -975,7 +968,10 @@ def main():
         if not tag or idx is None: return
         table = uuid_to_table.get(tag)
         if table and 0 <= idx < len(table.columns):
-            table.columns.pop(idx)
+            if isinstance(table, sqlp.Table):
+                db_model.drop_column(table, table.columns[idx].name)
+            else:
+                table.columns.pop(idx)
             redraw_block(tag)
 
     menu_column.add_command(label="Delete Column", command=on_delete_column)
@@ -1083,26 +1079,9 @@ def main():
         table = uuid_to_table.get(tag)
         if not table: return
         
-        # Check specific column FK deletion
-        if 0 <= idx < len(table.columns):
-            col = table.columns[idx]
-            if col.referenceTable:
-                # It is a Foreign Key, simple delete
-                col.referenceTable = None
-                col.referenceColumn = None
-                print(f"Deleted FK on {table.name}.{col.name}")
-        
-        # Check Reference deletion (Cascade)
-        # Search ALL tables for columns referencing THIS column
-        col_name = table.columns[idx].name
-        for t in db_model.tables:
-            for c in t.columns:
-                 if c.referenceTable == table.name and c.referenceColumn == col_name:
-                     c.referenceTable = None
-                     c.referenceColumn = None
-                     print(f"Deleted reference from {t.name}.{c.name} to {table.name}.{col_name}")
-        
-        draw_links()
+        if isinstance(table, sqlp.Table) and 0 <= idx < len(table.columns):
+            db_model.remove_links(table, table.columns[idx].name)
+            draw_links()
 
     menu_column.add_command(label="Delete Link", command=on_delete_link_column)
     
@@ -1110,45 +1089,15 @@ def main():
     menu_link = Menu(root, tearoff=0)
     
     def on_delete_link_line():
-        link_tag = ctx_menu_data["link_tag"] # Expected format: link_src_UUID_IDX
-        if not link_tag: return
-        
-        try:
-             parts = link_tag.split("_")
-             # format: link_src_{uuid}_{idx}
-             # uuid might haveunderscores? UUID usually uses hyphens.
-             # Let's handle parsing carefully.
-             # parts[0] = link
-             # parts[1] = src
-             # parts[-1] = idx
-             # middle = uuid
-             
-             idx = int(parts[-1])
-             uuid_str = "_".join(parts[2:-1])
-             
-             table = uuid_to_table.get(f"uml_block_{uuid_str}")
-             # Wait, our tag constructed: f"link_src_{u_src}_{i}" where u_src is the full tag key "uml_block_..."
-             
-             # So u_src contains underscores. 
-             # Re-parse:
-             # prefix: "link_src_" length 9.
-             # suffix: "_{i}" last underscore.
-             
-             last_underscore = link_tag.rfind("_")
-             idx_str = link_tag[last_underscore+1:]
-             idx = int(idx_str)
-             
-             u_src = link_tag[9:last_underscore]
-             
-             table = uuid_to_table.get(u_src)
-             if table and 0 <= idx < len(table.columns):
-                 col = table.columns[idx]
-                 col.referenceTable = None
-                 col.referenceColumn = None
-                 print(f"Deleted link via line click: {table.name}.{col.name}")
-                 draw_links()
-        except Exception as e:
-            print(f"Error deleting link: {e}")
+        link_tag = ctx_menu_data["link_tag"]
+        if not link_tag:
+            return
+        source, index = link_tag[len("link_src_"):].rsplit("_", 1)
+        table = uuid_to_table.get(source)
+        if isinstance(table, sqlp.Table) and int(index) < len(table.foreignKeys):
+            table.foreignKeys.pop(int(index))
+            table.refresh_references()
+            draw_links()
 
     menu_link.add_command(label="Delete Link", command=on_delete_link_line)
 
@@ -1339,9 +1288,9 @@ def main():
                      
                      # Check if we are linking to same table? (Self-referencing is allowed)
                      
-                     src_col.referenceTable = target_table.name
-                     src_col.referenceColumn = tgt_col.name
-                     
+                     if isinstance(source_table, sqlp.Table):
+                         source_table.add_foreign_key([src_col.name], target_table.name, [tgt_col.name])
+
                      print(f"Created link: {source_table.name}.{src_col.name} -> {target_table.name}.{tgt_col.name}")
             
             # Finish link creation (success or cancel if clicked elsewhere)
@@ -1600,7 +1549,10 @@ def main():
                 return
             if is_title and entry:
                 new_text = entry.get()
-                table.name = new_text
+                if isinstance(table, sqlp.Table):
+                    db_model.rename_table(table, new_text)
+                else:
+                    table.name = new_text
             elif col_index is not None and name_entry and type_combo:
                 new_name = name_entry.get()
                 new_type = type_combo.get()
@@ -1608,7 +1560,10 @@ def main():
                 # Update column
                 if 0 <= col_index < len(table.columns):
                     col = table.columns[col_index]
-                    col.name = new_name
+                    if isinstance(table, sqlp.Table):
+                        db_model.rename_column(table, col, new_name)
+                    else:
+                        col.name = new_name
                     col.dataType = new_type
                     
                     # Update attributes

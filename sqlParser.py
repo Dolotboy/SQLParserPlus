@@ -79,10 +79,13 @@ class Column:
         return json.dumps(self, default=lambda o: o.__dict__, 
             sort_keys=True, indent=4)
 
-    def to_sql(self):
+    def to_sql(self, omit_primary=False):
         name = self.name.replace("`", "")
         data_type = self.dataType if self.dataType else "VARCHAR(255)"
-        attributes_str = " " + " ".join(self.attributes) if self.attributes else ""
+        attributes = self.attributes
+        if omit_primary:
+            attributes = [a for a in attributes if a.upper() not in {"PRIMARY", "KEY"}]
+        attributes_str = " " + " ".join(attributes) if attributes else ""
         return f"`{name}` {data_type}{attributes_str}"
 
     @staticmethod
@@ -96,11 +99,50 @@ class Column:
         col.referenceColumn = data.get('referenceColumn')
         return col
 
+def sql_columns(names):
+    return "(" + ", ".join(f"`{name}`" for name in names) + ")"
+
+
+def key_columns(text):
+    return [name.strip().strip("`") for name in text.split(",")]
+
+
+def parse_foreign_key(definition):
+    match = re.fullmatch(
+        r'FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+`?(\w+)`?\s*\(([^)]+)\)'
+        r'((?:\s+ON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|SET\s+NULL|RESTRICT|NO\s+ACTION))*)',
+        definition, re.IGNORECASE)
+    if match:
+        names, target, refs, action = match.groups()
+        return key_columns(names), target, key_columns(refs), action.strip()
+
+
 class Table:
     def __init__(self, name):
         self.name = name.replace("`", "") if name else name
         self.columns = []
-    
+        self.primaryKey = []
+        self.uniqueKeys = []
+        self.foreignKeys = []
+
+    def add_foreign_key(self, names, target, references, action=""):
+        if len(names) != len(references):
+            return
+        key = dict(columns=names, table=target, references=references, action=action)
+        if key not in self.foreignKeys:
+            self.foreignKeys.append(key)
+            self.refresh_references()
+
+    def refresh_references(self):
+        # Legacy column fields show one target. Prefer a single-column FK.
+        columns = {c.name: c for c in self.columns}
+        for col in self.columns:
+            col.add_reference(None, None)
+        for key in sorted(self.foreignKeys, key=lambda k: len(k["columns"]), reverse=True):
+            for name, ref in zip(key["columns"], key["references"]):
+                if name in columns:
+                    columns[name].add_reference(key["table"], ref)
+
     def add_column(self, column):
         self.columns.append(column)
     
@@ -114,9 +156,14 @@ class Table:
     def to_sql(self):
         name = self.name.replace("`", "")
         sql = f"CREATE TABLE `{name}` (\n"
-        columns_sql = []
-        for col in self.columns:
-            columns_sql.append("  " + col.to_sql())
+        primary = [c.name for c in self.columns if "PRIMARY" in c.attributes]
+        if set(primary) == set(self.primaryKey):
+            primary = self.primaryKey
+        columns_sql = ["  " + col.to_sql(omit_primary=True) for col in self.columns]
+        if primary:
+            columns_sql.append("  PRIMARY KEY " + sql_columns(primary))
+        for names in self.uniqueKeys:
+            columns_sql.append("  UNIQUE " + sql_columns(names))
         sql += ",\n".join(columns_sql)
         sql += "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;"
         return sql
@@ -127,6 +174,16 @@ class Table:
         columns_data = data.get('columns', [])
         for col_data in columns_data:
             table.add_column(Column.from_dict(col_data))
+        table.primaryKey = data.get("primaryKey", [])
+        table.uniqueKeys = data.get("uniqueKeys", [])
+        if "foreignKeys" in data:
+            table.foreignKeys = data["foreignKeys"]
+            table.refresh_references()
+        else:
+            legacy = [(c.name, c.referenceTable, c.referenceColumn) for c in table.columns
+                      if c.referenceTable and c.referenceColumn]
+            for name, target, ref in legacy:
+                table.add_foreign_key([name], target, [ref])
         return table
 
 class ViewColumn:
@@ -207,10 +264,13 @@ class QueryCreateTable:
         tableName = self.queryText[13:createStart].strip()
         tableInstance = Table(tableName)
 
-        columnText = self.queryText[createStart + 1: -1]
-        columnDefinitions = self.extract_column_definitions(columnText)
-
-        for columnDef in columnDefinitions:
+        columnText = self.queryText[createStart + 1:self.queryText.rfind(")")]
+        constraints = []
+        for columnDef in self.extract_column_definitions(columnText):
+            definition = re.sub(r'^CONSTRAINT\s+`?\w+`?\s+', '', columnDef, flags=re.I)
+            if re.match(r'^(?:PRIMARY\s+KEY|FOREIGN\s+KEY|UNIQUE)\b', definition, re.I):
+                constraints.append(definition)
+                continue
             columnParts = columnDef.strip().split(None, 1)
             if len(columnParts) >= 2:
                 columnName = columnParts[0]
@@ -218,8 +278,29 @@ class QueryCreateTable:
                 columnType, columnAttributes = Column.split_type_and_attributes(columnDefinition)
                 columnInstance = Column(columnName, columnType or columnParts[1], columnAttributes)
                 tableInstance.add_column(columnInstance)
+        columns = {c.name: c for c in tableInstance.columns}
+        for definition in constraints:
+            match = re.fullmatch(r'(PRIMARY\s+KEY|UNIQUE(?:\s+(?:KEY|INDEX))?)\s*(?:`?\w+`?\s*)?\(([^)]+)\)', definition, re.I)
+            if not match:
+                foreign_key = parse_foreign_key(definition)
+                if foreign_key:
+                    tableInstance.add_foreign_key(*foreign_key)
+                continue
+            names = key_columns(match.group(2))
+            if not all(name in columns for name in names):
+                continue
+            if match.group(1).upper().startswith("PRIMARY"):
+                tableInstance.primaryKey = names
+                for name in names:
+                    if "PRIMARY" not in columns[name].attributes:
+                        columns[name].attributes.extend(["PRIMARY", "KEY"])
+            elif len(names) == 1:
+                if "UNIQUE" not in columns[names[0]].attributes:
+                    columns[names[0]].attributes.append("UNIQUE")
+            else:
+                tableInstance.uniqueKeys.append(names)
         return tableInstance
-    
+
     def extract_column_definitions(self, columnText):
         columnDefinitions = []
         currentColumn = ""
@@ -242,11 +323,11 @@ class QueryCreateTable:
             elif char == ')':
                 openParentheses -= 1
             
-            currentColumn += char
-
             if openParentheses == 0 and quote is None and char == ',':
                 columnDefinitions.append(currentColumn.strip())
                 currentColumn = ""
+            else:
+                currentColumn += char
 
         # Add the last column    
         columnDefinitions.append(currentColumn.strip())
@@ -331,16 +412,13 @@ class AlterStatement:
         text = self.alterText.strip()
 
         if self.alterType == "ADD FOREIGN KEY":
-            # Extract concerned column, reference table, and reference column from the alter text.
-            match = re.match(
-                r'.*?(?:CONSTRAINT\s+`?[A-Za-z_][\w]*`?\s+)?FOREIGN\s+KEY\s+\(([^)]+)\)\s+REFERENCES\s+`?([\w]+)`?\s*\(([^)]+)\).*',
-                text,
-                re.IGNORECASE,
-            )
-            if match:
-                self.concernedColumn = self.normalize_name(match.group(1))
-                self.columnReferenceTable = self.normalize_name(match.group(2))
-                self.columnReferenceColumn = self.normalize_name(match.group(3))
+            definition = re.sub(r'^ADD\s+(?:CONSTRAINT\s+`?\w+`?\s+)?', '', text, flags=re.I)
+            self.foreignKey = parse_foreign_key(definition)
+            if self.foreignKey:
+                names, target, refs, _ = self.foreignKey
+                self.concernedColumn = ", ".join(names)
+                self.columnReferenceTable = target
+                self.columnReferenceColumn = ", ".join(refs)
         elif self.alterType in {"ADD PRIMARY KEY", "ADD UNIQUE KEY", "ADD KEY", "ADD INDEX"}:
             return
         elif self.alterType == "ADD":
@@ -461,45 +539,9 @@ class Script:
         return script
     
     def format(self, scriptPath):
-        scriptFile=open(scriptPath,"r")
-        text = ""
-        for line in scriptFile.readlines():
-            # Do not treat comments
-            if line.startswith("--"):
-                continue
-            # ADD SPACE AT THE END OF LINE FINISHING WITH A ","
-            line = line.replace(",", ", ")
-            # LOCATE DECIMAL INDEX AND REMOVE SPACE IF EXIST
-            flag = True
-            startIndex = 0
-            while flag:
-                decimalStart = line.find("DECIMAL", startIndex)
-                if decimalStart != -1:
-                    decimalStart = decimalStart - 1 # -1 is used to englobe the "D"
-                    decimalEnd = line.find(")", decimalStart) + 1 # +1 is used to englobe the ")"
-                    decimalText = line[decimalStart + 1:decimalEnd] # 1:decimalEnd is because string slice notaton is start::stop
-                    newDecimalText = decimalText.replace(" ", "")
-                    line = line.replace(decimalText, newDecimalText)
-                    startIndex = decimalStart + 2 # Add 2 to the starting index so it can look for a new one
-                else:
-                    flag = False
-            # LOCATE ENUM INDEX AND REMOVE SPACE IF EXIST
-            flag = True
-            startIndex = 0
-            while flag:
-                enumStart = line.find("ENUM", startIndex)
-                if enumStart != -1:
-                    enumStart = enumStart - 1 # -1 is used to englobe the "E"
-                    enumEnd = line.find(")", enumStart) + 1 # +1 is used to englobe the ")"
-                    enumText = line[enumStart + 1:enumEnd] # 1:enumEnd is because string slice notaton is start::stop
-                    newEnumText = enumText.replace(" ", "")
-                    line = line.replace(enumText, newEnumText)
-                    startIndex = enumStart + 2 # Add 2 to the starting index so it can look for a new one
-                else:
-                    flag = False
-            text += line
-        return text
-    
+        with open(scriptPath, "r") as scriptFile:
+            return "".join(line for line in scriptFile if not line.startswith("--"))
+
     def extract_queries_create_table(self):
         queries = self.scriptText.split(';')
 
@@ -566,6 +608,46 @@ class DB:
         else:
             self.script = Script()
 
+    def remove_links(self, table, name=None):
+        for source in self.tables:
+            source.foreignKeys = [
+                key for key in source.foreignKeys
+                if not (source is table and (name is None or name in key["columns"]))
+                and not (key["table"] == table.name and (name is None or name in key["references"]))
+            ]
+            source.refresh_references()
+
+    def drop_column(self, table, name):
+        self.remove_links(table, name)
+        table.columns = [c for c in table.columns if c.name != name]
+        table.primaryKey = [n for n in table.primaryKey if n != name]
+        table.uniqueKeys = [names for names in table.uniqueKeys if name not in names]
+
+    def rename_table(self, table, new_name):
+        for source in self.tables:
+            for key in source.foreignKeys:
+                if key["table"] == table.name:
+                    key["table"] = new_name
+            source.refresh_references()
+        table.name = new_name
+
+    def rename_column(self, table, column, new_name):
+        old_name = column.name
+        column.name = new_name
+
+        def rename(names):
+            return [new_name if n == old_name else n for n in names]
+
+        table.primaryKey = rename(table.primaryKey)
+        table.uniqueKeys = [rename(names) for names in table.uniqueKeys]
+        for source in self.tables:
+            for key in source.foreignKeys:
+                if source is table:
+                    key["columns"] = rename(key["columns"])
+                if key["table"] == table.name:
+                    key["references"] = rename(key["references"])
+            source.refresh_references()
+
     def build_model(self):
         self.tables = []
         self.views = []
@@ -581,15 +663,13 @@ class DB:
 
         queriesToProceed = self.script.queriesAlterTable.copy() 
         for query in queriesToProceed[:]: 
-            query.extract_data()
             for table in self.tables:
                 if table.name == query.table:
                     for alterStatement in query.alterStatements:
-                        if alterStatement.concernedColumn:
-                            for column in table.columns:
-                                if column.name == alterStatement.concernedColumn:
-                                    column.referenceTable = alterStatement.columnReferenceTable
-                                    column.referenceColumn = alterStatement.columnReferenceColumn
+                        if alterStatement.alterType == "ADD FOREIGN KEY":
+                            if alterStatement.foreignKey:
+                                table.add_foreign_key(*alterStatement.foreignKey)
+                            continue
 
                         if alterStatement.alterType in {"ADD PRIMARY KEY", "ADD UNIQUE KEY", "ADD KEY", "ADD INDEX"}:
                             continue
@@ -603,12 +683,12 @@ class DB:
                                 ))
 
                         elif alterStatement.alterType in {"DROP COLUMN", "DROP"} and alterStatement.columnName:
-                            table.columns = [column for column in table.columns if column.name != alterStatement.columnName]
+                            self.drop_column(table, alterStatement.columnName)
 
                         elif alterStatement.alterType in {"RENAME COLUMN", "RENAME"} and alterStatement.columnName and alterStatement.newColumnName:
                             for column in table.columns:
                                 if column.name == alterStatement.columnName:
-                                    column.name = alterStatement.newColumnName
+                                    self.rename_column(table, column, alterStatement.newColumnName)
 
                         elif alterStatement.alterType in {"ALTER COLUMN", "MODIFY COLUMN", "MODIFY"} and alterStatement.columnName:
                             for column in table.columns:
@@ -632,14 +712,10 @@ class DB:
         for table in self.tables:
             table_name = table.name.replace("`", "")
             fks = []
-            for col in table.columns:
-                if col.referenceTable and col.referenceColumn:
-                    col_name = col.name.replace("`", "")
-                    ref_table = col.referenceTable.replace("`", "")
-                    ref_col = col.referenceColumn.replace("`", "")
-                    fk_name = f"fk_{table_name}_{col_name}"
-                    fk_sql = f"ALTER TABLE `{table_name}` ADD CONSTRAINT `{fk_name}` FOREIGN KEY (`{col_name}`) REFERENCES `{ref_table}` (`{ref_col}`);"
-                    fks.append(fk_sql)
+            for key in table.foreignKeys:
+                action = " " + key["action"] if key["action"] else ""
+                fks.append(f"ALTER TABLE `{table_name}` ADD FOREIGN KEY {sql_columns(key['columns'])} "
+                           f"REFERENCES `{key['table']}` {sql_columns(key['references'])}{action};")
             if fks:
                 sql_parts.append("\n".join(fks))
 
