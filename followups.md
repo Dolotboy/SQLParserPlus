@@ -1,5 +1,41 @@
 # SQLParserPlus implementation notes
 
+## Block sizing when importing a diagram
+
+With **Use Dominant Block Size** enabled, importing a file used to follow the
+same sizing rule as clicking **Add Table** or **Add View**. A short table near
+the start of the file could set the dimensions for every later block. In
+[`example-script10.sql`](Demo/example-script10.sql), the editor shrank the
+text in `providers` and still drew several rows below the bottom border.
+
+In [app.pyw](app.pyw), `initial_block_size()` now distinguishes manual creation
+from file loading. With the option enabled, the following rules apply.
+
+| Action | Sizing rule |
+| --- | --- |
+| Add a table or view manually | Use the most common block dimensions on the canvas, as before. |
+| Import SQL | Measure each title and its widest row, including badges and default values. Reserve enough height for every row and the table's add button. |
+| Load JSON | Keep the saved center and use the saved width and height as independent minimums. Expand only the dimensions that need more space. |
+| Drag a resize handle | Give the user control of that block's size for the rest of the session. |
+
+The editor tracks automatically sized blocks in `auto_fit_blocks`. They share
+the canvas zoom level, so a table with sixteen columns uses the same text size
+as a table with one. Tk rounds font sizes to whole points. Simply scaling the
+rectangle can therefore leave too little space after several rows. On zoom,
+the editor measures the rounded fonts again, redraws the affected blocks around
+their centers and reconnects the links once all rows are in place. It reuses
+fonts across blocks at the same size.
+
+The option is evaluated when a block is created or loaded. Toggling it leaves
+existing blocks alone. Importing with the option disabled keeps the previous
+sizing behavior. The change concerns block dimensions only. It does not arrange
+blocks or move neighboring tables out of the way.
+
+The [Tkinter tests](Unit%20Test/test_create_constraints_ui.py) check text bounds,
+font sizes and link positions at several zoom levels. A separate JSON case
+checks that a small view grows, a large table keeps its saved dimensions and
+manually added blocks still inherit the dominant size.
+
 ## Table constraints in example-script10.sql
 
 [The MySQL example](Demo/example-script10.sql) declares keys inside `CREATE TABLE`.

@@ -1,12 +1,14 @@
 import os
 import json
 import tkinter as tk
+from tkinter import font as tkfont
 from tkinter import Menu
 from tkinter import ttk
 from tkinter import filedialog as fd
 from tkinter.filedialog import askdirectory
 import uuid
 from collections import Counter
+from functools import lru_cache
 import sqlParser as sqlp
 
 
@@ -25,6 +27,7 @@ def main():
     # Mapping visual blocks UUID -> Table object
     uuid_to_table = {}
     custom_block_sizes = {}
+    auto_fit_blocks = set()
     
     # Context menu state
     ctx_menu_data = {"uuid": None, "column_index": None, "link_tag": None}
@@ -313,8 +316,9 @@ def main():
         db_model = None
         filename = None
         uuid_to_table.clear()
+        auto_fit_blocks.clear()
+        custom_block_sizes.clear()
         canvas.delete("all")
-        zoom_state["level"] = 1.0
         zoom_state["level"] = 1.0
         # Restore default label
         if file_label_widget:
@@ -376,11 +380,24 @@ def main():
             state=state,
         )
 
+    @lru_cache(maxsize=16)
+    def block_fonts(title_size, column_size, is_view):
+        title = tkfont.Font(family="Arial", size=title_size, weight="bold",
+                            slant="italic" if is_view else "roman")
+        return title, tkfont.Font(family="Arial", size=column_size)
+
+    def block_style(tag_id, is_view=False):
+        scale = zoom_state["level"] if tag_id in auto_fit_blocks else 1.0
+        title, column = block_fonts(max(1, round(12 * scale)), max(1, round(10 * scale)), is_view)
+        return title, column, scale
+
+    def fit_imported_block(tag_id, width, height, scale):
+        # Saved dimensions are a lower bound. Never shrink text to fit them.
+        saved_w, saved_h = custom_block_sizes.get(tag_id, (0, 0))
+        return max(width, saved_w * scale), max(height, saved_h * scale)
+
     def draw_table_block(table, center_x, center_y, tag_id, block_size=None):
-        # Calculate text size for title
-        from tkinter import font as tkfont
-        title_font = tkfont.Font(family="Arial", size=12, weight="bold")
-        col_font = tkfont.Font(family="Arial", size=10)
+        title_font, col_font, scale = block_style(tag_id)
         
         # Measure title width
         title_w = title_font.measure(table.name)
@@ -411,25 +428,29 @@ def main():
             max_col_w = max(max_col_w, w)
             col_items_metrics.append((col_str, w))
             
-        padding_x = 10
+        padding_x = 10 * scale
         # padding_y = 5 # Used inside loops, redefined below
         
         # Calculate Block Dimensions
         # Width is max of title or widest column, plus padding
         block_w = max(title_w, max_col_w) + padding_x * 2 + 20 # Extra 20 for safety/visual
         
-        padding_y = 5 
+        padding_y = 5 * scale
         # Height: title + separator + columns + padding
         # Title section height
         header_h = title_h + padding_y * 2
         
         # Columns section height
-        cols_h = len(table.columns) * (col_h + 2) + padding_y # +2 for spacing line
+        cols_h = len(table.columns) * (col_h + 2 * scale) + padding_y
         
-        btn_row_h = 22 # Space for the "+" button row
+        btn_row_h = 22 * scale
         block_h = header_h + cols_h + btn_row_h
 
-        if block_size:
+        if tag_id in auto_fit_blocks:
+            block_w, block_h = fit_imported_block(tag_id, block_w, block_h, scale)
+            initial_scale = 1.0
+            content_scale = scale
+        elif block_size:
             natural_block_w = block_w
             natural_block_h = block_h
             layout_scale_x = block_size[0] / natural_block_w
@@ -455,7 +476,6 @@ def main():
             cols_h = len(table.columns) * (col_h + 2 * layout_scale_y * zoom_state["level"]) + padding_y
             btn_row_h = 22 * layout_scale_y * zoom_state["level"]
 
-        if block_size:
             block_w *= zoom_state["level"]
             block_h *= zoom_state["level"]
         else:
@@ -490,13 +510,13 @@ def main():
             cid = canvas.create_text(col_x, current_y, text=col_str, font=col_font, 
                                anchor="nw", tags=(tag_id, col_tag, "type:column", f"scale:{initial_scale}"))
             
-            current_y += col_h + 2
+            current_y += col_h + 2 * scale
             
         # Draw Add Column Button (+)
         btn_size = 18
         btn_font_size = 12
         btn_inset = 5
-        if block_size:
+        if block_size or tag_id in auto_fit_blocks:
             btn_size *= content_scale
             btn_font_size = max(1, round(btn_font_size * content_scale))
             btn_inset *= content_scale
@@ -525,9 +545,7 @@ def main():
 
     
     def draw_view_block(view, center_x, center_y, tag_id, block_size=None):
-        from tkinter import font as tkfont
-        title_font = tkfont.Font(family="Arial", size=12, weight="bold", slant="italic")
-        col_font = tkfont.Font(family="Arial", size=10)
+        title_font, col_font, scale = block_style(tag_id, is_view=True)
         
         title_w = title_font.measure(view.name)
         title_h = title_font.metrics("linespace")
@@ -546,16 +564,19 @@ def main():
             max_col_w = max(max_col_w, w)
             col_items_metrics.append((col_str, w))
             
-        padding_x = 10
+        padding_x = 10 * scale
         block_w = max(title_w, max_col_w) + padding_x * 2 + 20
-        padding_y = 5 
+        padding_y = 5 * scale
         header_h = title_h + padding_y * 2
-        cols_h = len(view.columns) * (col_h + 2) + padding_y
+        cols_h = len(view.columns) * (col_h + 2 * scale) + padding_y
         
         btn_row_h = 0
         block_h = header_h + cols_h + btn_row_h
 
-        if block_size:
+        if tag_id in auto_fit_blocks:
+            block_w, block_h = fit_imported_block(tag_id, block_w, block_h, scale)
+            initial_scale = 1.0
+        elif block_size:
             natural_block_w = block_w
             natural_block_h = block_h
             layout_scale_x = block_size[0] / natural_block_w
@@ -581,7 +602,6 @@ def main():
             header_h = title_h + padding_y * 2
             cols_h = len(view.columns) * (col_h + 2 * layout_scale_y * zoom_state["level"]) + padding_y
 
-        if block_size:
             block_w *= zoom_state["level"]
             block_h *= zoom_state["level"]
         else:
@@ -609,7 +629,7 @@ def main():
             col_tag = f"col_idx:{i}"
             cid = canvas.create_text(col_x, current_y, text=col_str, font=col_font, 
                                anchor="nw", tags=(tag_id, col_tag, "type:view", "type:column", f"scale:{initial_scale}"), state=state)
-            current_y += col_h + 2
+            current_y += col_h + 2 * scale
 
         draw_resize_handle(x2, y2, tag_id, state, ("type:view",))
 
@@ -703,6 +723,16 @@ def main():
                             canvas.create_line(*src_pt, *tgt_pt, arrow=tk.LAST, fill="black", width=2,
                                                tags=("link_line", f"link_src_{u_src}_{key_index}"))
 
+    def initial_block_size(tag, created_manually, saved_size):
+        if consistent_block_size.get():
+            if created_manually:
+                saved_size = saved_size or get_dominant_block_size()
+            else:
+                auto_fit_blocks.add(tag)
+        if saved_size:
+            custom_block_sizes[tag] = saved_size
+        return saved_size
+
     def add_table_block(table_name: str = "Table_Name", table_x: int = 325, table_y: int = 85, add_to_model: bool = True, block_size=None):
         nonlocal db_model
         if db_model is None:
@@ -734,11 +764,10 @@ def main():
         center_x = table_x
         center_y = table_y
         
-        block_size = block_size or (get_dominant_block_size() if consistent_block_size.get() else None)
-        if block_size:
-            custom_block_sizes[tag_uuid] = block_size
+        block_size = initial_block_size(tag_uuid, add_to_model, block_size)
         draw_table_block(target_table, center_x, center_y, tag_uuid, block_size)
-        draw_links()
+        if add_to_model:
+            draw_links()
 
 
     
@@ -766,13 +795,12 @@ def main():
         center_x = view_x
         center_y = view_y
         
-        block_size = block_size or (get_dominant_block_size() if consistent_block_size.get() else None)
-        if block_size:
-            custom_block_sizes[tag_uuid] = block_size
+        block_size = initial_block_size(tag_uuid, add_to_model, block_size)
         draw_view_block(target_view, center_x, center_y, tag_uuid, block_size)
-        draw_links()
+        if add_to_model:
+            draw_links()
 
-    def redraw_block(tag_uuid):
+    def redraw_block(tag_uuid, refresh_links=True):
         table = uuid_to_table.get(tag_uuid)
         if not table:
             return
@@ -792,7 +820,7 @@ def main():
             block_h = coords[3] - coords[1]
             zoom_level = zoom_state["level"]
             block_size = custom_block_sizes.get(tag_uuid)
-            if block_size is None and consistent_block_size.get():
+            if block_size is None and consistent_block_size.get() and tag_uuid not in auto_fit_blocks:
                 block_size = (round(block_w / zoom_level), round(block_h / zoom_level))
         else:
             center_x = 325
@@ -808,9 +836,10 @@ def main():
             draw_view_block(table, center_x, center_y, tag_uuid, block_size)
         else:
             draw_table_block(table, center_x, center_y, tag_uuid, block_size)
-        draw_links()
-        apply_selection_visuals()
-        update_highlight()
+        if refresh_links:
+            draw_links()
+            apply_selection_visuals()
+            update_highlight()
 
     def update_highlight():
         # Clear previous highlights
@@ -953,6 +982,8 @@ def main():
 
             # Remove from visual mapping
             del uuid_to_table[tag]
+            auto_fit_blocks.discard(tag)
+            custom_block_sizes.pop(tag, None)
             
             # Remove from canvas
             canvas.delete(tag)
@@ -1366,6 +1397,7 @@ def main():
             zoom_level = zoom_state["level"]
             block_width = max(60, (pointer_x - resize_state["origin_x"]) / zoom_level)
             block_height = max(40, (pointer_y - resize_state["origin_y"]) / zoom_level)
+            auto_fit_blocks.discard(group_tag)
             custom_block_sizes[group_tag] = (block_width, block_height)
             center_x = resize_state["origin_x"] + block_width * zoom_level / 2
             center_y = resize_state["origin_y"] + block_height * zoom_level / 2
@@ -1667,6 +1699,19 @@ def main():
         
         # 3. Update Global Zoom State
         zoom_state["level"] *= factor
+
+        # Tk rounds font sizes to whole points. Measure again at the new zoom
+        # so rounding errors cannot accumulate over a long list of columns.
+        if auto_fit_blocks:
+            for bg in canvas.find_withtag("type:table_bg"):
+                tag = canvas.gettags(bg)[0]
+                if tag in auto_fit_blocks:
+                    above = canvas.find_above(tag)
+                    redraw_block(tag, refresh_links=False)
+                    if above:
+                        canvas.tag_lower(tag, above[0])
+            draw_links()
+            apply_selection_visuals()
         
         # 4. Update Scrollregion
         # We need to update this so the scrollbars know the new universe size
@@ -1706,6 +1751,8 @@ def main():
         def update_font_size(tag_type, base_size, is_bold=False):
             for item in canvas.find_withtag(tag_type):
                 tags = canvas.gettags(item)
+                if tags[0] in auto_fit_blocks:
+                    continue
                 scale = 1.0
                 for t in tags:
                     if t.startswith("scale:"):
